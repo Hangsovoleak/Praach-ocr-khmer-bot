@@ -1,0 +1,12 @@
+fastapi
+uvicorn
+python-multipart
+httpx
+pillow
+pytesseract
+opencv-python
+khmernormalizer
+pymupdf
+khmer-ocr @ git+https://github.com/seanghay/KhmerOCR@68c2c72
+pytest
+jiwer

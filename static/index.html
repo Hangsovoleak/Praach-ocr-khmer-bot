@@ -1,0 +1,34 @@
+<!doctype html><html lang="km"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KhmerOCR Chatbot</title>
+<link href="https://fonts.googleapis.com/css2?family=Kantumruy+Pro:wght@400;600&display=swap" rel="stylesheet">
+<style>
+body{margin:0;display:flex;height:100vh;font:16px/1.8 'Kantumruy Pro','Noto Sans Khmer',sans-serif;color:#1f2937}
+aside{width:230px;background:#f5f6f7;padding:12px;overflow:auto}main{flex:1;display:flex;flex-direction:column;min-width:0}
+#log{flex:1;overflow:auto;padding:16px}button,input,select{font:inherit;border:1px solid #d5d9df;border-radius:8px;background:#fff;padding:4px 12px}
+article{max-width:720px;margin:0 auto 14px;white-space:pre-wrap;overflow-wrap:anywhere}article.doc{border:1px solid #d5d9df;border-radius:12px;padding:12px}
+img{max-width:100%;max-height:260px}form{display:flex;gap:8px;padding:12px;flex-wrap:wrap}#t{flex:1}.row{display:flex;gap:4px;margin-top:6px}
+@media(max-width:640px){body{flex-direction:column}aside{width:auto;max-height:25vh}}
+</style>
+<aside><button id="new">ការសន្ទនាថ្មី New chat</button><div id="list"></div></aside>
+<main><div id="log"></div><div id="status" role="status" style="padding:0 16px"></div>
+<form id="f"><input type="file" id="file" accept="image/png,image/jpeg,image/webp" multiple aria-label="Images"><select id="docs" aria-label="Document"></select><input id="t" placeholder="សួរអំពីឯកសារ Ask about the document"><button>ផ្ញើ Send</button></form></main>
+<script>
+const $=id=>document.getElementById(id);let cid;
+const el=(tag,text,parent,cls)=>{const e=document.createElement(tag);e.textContent=text;if(cls)e.className=cls;parent.append(e);return e};
+async function api(url,opt){const r=await fetch('/api/'+url,opt),j=await r.json();if(!r.ok)throw Error(typeof j.detail=='string'?j.detail:'Invalid request');return j}
+const run=fn=>async(...a)=>{try{await fn(...a)}catch(e){$('status').textContent=e.message}};
+async function list(){const l=await api('conversations');$('list').textContent='';for(const c of l){const row=el('div','',$('list'),'row');el('button',c.title,row).onclick=run(()=>open(c.id));el('button','លុប',row).onclick=run(async()=>{await api('conversations/'+c.id,{method:'DELETE'});if(cid==c.id){cid=null;$('log').textContent=$('docs').textContent=''}await list()})}}
+async function open(id){cid=id;const h=await api('chat/'+id);$('log').textContent=$('docs').textContent='';
+if(!h.documents.length)el('article','សូមបញ្ចូលរូបភាព។ Add, drop or paste an image to start.',$('log'));
+h.documents.forEach((d,i)=>{el('option','ឯកសារ '+(i+1),$('docs')).value=d.document_id;const a=el('article','',$('log'),'doc');el('img','',a).src='/api/ocr/'+d.document_id+'/image';
+el('div',`ឯកសារ ${i+1}: ${d.detected_languages.join(', ')||'no text found'}${d.confidence==null?'':', confidence '+Math.round(d.confidence*100)+'%'}`,a);el('div',d.extracted_text,a);
+el('button','ចម្លង Copy',a).onclick=run(()=>navigator.clipboard.writeText(d.extracted_text));
+el('button','ទាញយក Download',a).onclick=()=>{const l=document.createElement('a');l.href=URL.createObjectURL(new Blob([d.extracted_text],{type:'text/plain;charset=utf-8'}));l.download='ocr.txt';l.click()}});
+if(h.documents.length)$('docs').value=h.documents.at(-1).document_id;
+for(const m of h.messages)el('article',(m.role=='user'?'អ្នក៖ ':'AI: ')+m.content,$('log'))}
+const create=async()=>{await open((await api('conversations',{method:'POST'})).id);await list()};
+const upload=run(async files=>{if(!cid)await create();const id=cid;for(const [i,f] of [...files].entries()){$('status').textContent=`កំពុងអាន Reading ${i+1}/${files.length}…`;const b=new FormData();b.append('file',f);b.append('conversation_id',id);await api('ocr/extract',{method:'POST',body:b})}$('status').textContent='';await open(id);await list()});
+$('new').onclick=run(create);$('file').onchange=e=>upload(e.target.files);
+ondragover=e=>e.preventDefault();ondrop=e=>{e.preventDefault();upload(e.dataTransfer.files)};onpaste=e=>{if(e.clipboardData.files.length)upload(e.clipboardData.files)};
+$('f').onsubmit=run(async e=>{e.preventDefault();const message=$('t').value.trim();if(!message)return;if(!$('docs').value)throw Error('Add an image first');$('status').textContent='…';await api('chat/message',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({conversation_id:cid,document_id:$('docs').value,message})});$('t').value=$('status').textContent='';await open(cid)});
+run(list)();
+</script></html>
