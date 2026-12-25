@@ -194,13 +194,20 @@ def test_bot_flows_settings_live_status_and_actions(monkeypatch):
     bot.process(_cb("cfg:lang:khmer", message_id=settings_msg["id"]))
     bot.process(_cb("cfg:scan:enhance", message_id=settings_msg["id"]))
     bot.process(_cb("cfg:fmt:md", message_id=settings_msg["id"]))
+    bot.process(_cb("cfg:struct:on", message_id=settings_msg["id"]))
     prefs = bot.get_prefs("1")
-    assert prefs == {"language_mode": "khmer", "scan_mode": "enhance", "output_format": "md"}
+    assert prefs == {
+        "language_mode": "khmer",
+        "scan_mode": "enhance",
+        "output_format": "md",
+        "structure_view": "on",
+    }
 
-    # Reset to auto/fast/text for OCR verification
+    # Reset to auto/fast/text/off for OCR verification
     bot.update_pref("1", "language_mode", "auto")
     bot.update_pref("1", "scan_mode", "fast")
     bot.update_pref("1", "output_format", "text")
+    bot.update_pref("1", "structure_view", "off")
 
     # Send photo -> live stage edits + OCR text + inline action buttons
     st["sent"].clear()
@@ -217,6 +224,11 @@ def test_bot_flows_settings_live_status_and_actions(monkeypatch):
     cb_data = {b["callback_data"] for b in buttons}
     assert all(len(d) <= 64 for d in cb_data)
     doc_id = next(d.split(":")[2] for d in cb_data if d.startswith("act:enh:"))
+
+    # Action: Structure View
+    assert f"act:str:{doc_id}" in cb_data
+    bot.process(_cb(f"act:str:{doc_id}"))
+    assert any(h in st["sent"][-1]["text"] for h in ("Header", "Body", "Footer"))
 
     # Action: Clean Spaces
     bot.process(_cb(f"act:cln:{doc_id}"))

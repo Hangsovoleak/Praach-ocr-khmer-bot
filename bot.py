@@ -94,11 +94,13 @@ SUPPORTED_PDF_MIMES: set[str] = {"application/pdf"}
 VALID_LANG_MODES = ("auto", "khmer", "english")
 VALID_SCAN_MODES = ("fast", "enhance")
 VALID_OUTPUT_FORMATS = ("text", "txt", "docx", "md")
+VALID_STRUCTURE_VIEWS = ("off", "on")
 
 DEFAULT_PREFS: dict[str, str] = {
     "language_mode": "auto",
     "scan_mode": "fast",
     "output_format": "text",
+    "structure_view": "off",
 }
 
 # Database tables owned by the Telegram bot
@@ -108,8 +110,14 @@ main.q(
     "user_id TEXT PRIMARY KEY, "
     "language_mode TEXT NOT NULL DEFAULT 'auto', "
     "scan_mode TEXT NOT NULL DEFAULT 'fast', "
-    "output_format TEXT NOT NULL DEFAULT 'text')"
+    "output_format TEXT NOT NULL DEFAULT 'text', "
+    "structure_view TEXT NOT NULL DEFAULT 'off')"
 )
+# Safe migration for pre-existing telegram.db files created before structure_view existed.
+try:
+    main.q("ALTER TABLE tg_prefs ADD COLUMN structure_view TEXT NOT NULL DEFAULT 'off'")
+except Exception:
+    pass
 
 
 # ---------------------------------------------------------------------------
@@ -173,7 +181,7 @@ _ocr_queue = _OCRQueue(MAX_CONCURRENT_OCR)
 
 def get_prefs(user_id: str) -> dict[str, str]:
     rows = main.q(
-        "SELECT language_mode, scan_mode, output_format FROM tg_prefs WHERE user_id=?",
+        "SELECT language_mode, scan_mode, output_format, structure_view FROM tg_prefs WHERE user_id=?",
         str(user_id),
     )
     if not rows:
@@ -183,6 +191,7 @@ def get_prefs(user_id: str) -> dict[str, str]:
         "language_mode": row["language_mode"] if row["language_mode"] in VALID_LANG_MODES else "auto",
         "scan_mode": row["scan_mode"] if row["scan_mode"] in VALID_SCAN_MODES else "fast",
         "output_format": row["output_format"] if row["output_format"] in VALID_OUTPUT_FORMATS else "text",
+        "structure_view": row["structure_view"] if row["structure_view"] in VALID_STRUCTURE_VIEWS else "off",
     }
 
 
@@ -191,22 +200,25 @@ def update_pref(user_id: str, key: str, value: str) -> dict[str, str]:
         "language_mode": VALID_LANG_MODES,
         "scan_mode": VALID_SCAN_MODES,
         "output_format": VALID_OUTPUT_FORMATS,
+        "structure_view": VALID_STRUCTURE_VIEWS,
     }
     if key not in allowed or value not in allowed[key]:
         raise ValueError(f"Invalid preference: {key}={value!r}")
     prefs = get_prefs(user_id)
     prefs[key] = value
     main.q(
-        "INSERT INTO tg_prefs(user_id, language_mode, scan_mode, output_format) "
-        "VALUES(?,?,?,?) "
+        "INSERT INTO tg_prefs(user_id, language_mode, scan_mode, output_format, structure_view) "
+        "VALUES(?,?,?,?,?) "
         "ON CONFLICT(user_id) DO UPDATE SET "
         "language_mode=excluded.language_mode, "
         "scan_mode=excluded.scan_mode, "
-        "output_format=excluded.output_format",
+        "output_format=excluded.output_format, "
+        "structure_view=excluded.structure_view",
         str(user_id),
         prefs["language_mode"],
         prefs["scan_mode"],
         prefs["output_format"],
+        prefs["structure_view"],
     )
     return prefs
 
@@ -489,11 +501,13 @@ def settings_text(prefs: dict[str, str]) -> str:
     lang_labels = {"auto": "Auto (KH+EN)", "khmer": "Khmer Only", "english": "English Only"}
     scan_labels = {"fast": "Fast", "enhance": "Enhance (Phone Photos)"}
     fmt_labels = {"text": "Chat Message", "txt": ".txt File", "docx": ".docx Word", "md": ".md Markdown"}
+    struct_label = "On (Header / Body / Footer)" if prefs.get("structure_view") == "on" else "Off"
     return (
         "⚙️ ការកំណត់របស់អ្នក / Your Settings\n\n"
         f"🌐 Language: {lang_labels.get(prefs['language_mode'], prefs['language_mode'])}\n"
         f"✨ Scan mode: {scan_labels.get(prefs['scan_mode'], prefs['scan_mode'])}\n"
-        f"📄 Output: {fmt_labels.get(prefs['output_format'], prefs['output_format'])}\n\n"
+        f"📄 Output: {fmt_labels.get(prefs['output_format'], prefs['output_format'])}\n"
+        f"📑 Structure View: {struct_label}\n\n"
         "ចុចប៊ូតុងខាងក្រោមដើម្បីប្តូរ (Tap a button to toggle):"
     )
 
@@ -502,6 +516,8 @@ def settings_keyboard(prefs: dict[str, str]) -> dict[str, Any]:
     lang = prefs["language_mode"]
     scan = prefs["scan_mode"]
     fmt = prefs["output_format"]
+    struct = prefs.get("structure_view", "off")
+    next_struct = "off" if struct == "on" else "on"
     return {
         "inline_keyboard": [
             [
@@ -519,6 +535,9 @@ def settings_keyboard(prefs: dict[str, str]) -> dict[str, Any]:
                 {"text": _mark(fmt == "docx", ".docx"), "callback_data": "cfg:fmt:docx"},
                 {"text": _mark(fmt == "md", ".md"), "callback_data": "cfg:fmt:md"},
             ],
+            [
+                {"text": _mark(struct == "on", "📑 Structure View"), "callback_data": f"cfg:struct:{next_struct}"},
+            ],
         ]
     }
 
@@ -534,6 +553,9 @@ def result_actions_keyboard(doc_id: str) -> dict[str, Any]:
             [
                 {"text": "📄 Export .txt", "callback_data": f"act:txt:{doc_id}"},
                 {"text": "📝 Export .docx", "callback_data": f"act:doc:{doc_id}"},
+            ],
+            [
+                {"text": "📑 Structure View", "callback_data": f"act:str:{doc_id}"},
             ],
         ]
     }
@@ -672,6 +694,8 @@ async def _deliver_ocr_result(
     res: ocr.OCRResult,
     output_format: str,
     filename_stem: str = "praach_ocr",
+    *,
+    structure_view: bool = False,
 ) -> None:
     kb = result_actions_keyboard(doc_id)
     if not res.text:
@@ -684,17 +708,21 @@ async def _deliver_ocr_result(
         )
         return
 
+    display_text = ocr.format_structured_text(res.sections) if structure_view and res.sections else res.text
+    if not display_text:
+        display_text = res.text
+
     meta = res.to_dict()
     effective_fmt = output_format
     auto_note = ""
-    if output_format == "text" and len(res.text) > LONG_OUTPUT_THRESHOLD:
+    if output_format == "text" and len(display_text) > LONG_OUTPUT_THRESHOLD:
         effective_fmt = "txt"
         auto_note = "📎 អត្ថបទវែង — បានផ្ញើជាឯកសារ .txt (Long text attached as .txt)\n"
 
     if effective_fmt in ("txt", "docx", "md"):
         tmp_path: Optional[Path] = None
         try:
-            tmp_path = await asyncio.to_thread(_write_export_temp_file, res.text, effective_fmt, meta)
+            tmp_path = await asyncio.to_thread(_write_export_temp_file, display_text, effective_fmt, meta)
             caption = (
                 f"{auto_note}✨ {filename_stem}.{effective_fmt} "
                 f"({res.page_count}p · {res.language_mode})"
@@ -707,7 +735,7 @@ async def _deliver_ocr_result(
                 tmp_path.unlink(missing_ok=True)
         return
 
-    await asyncio.to_thread(send, chat, res.text, kb)
+    await asyncio.to_thread(send, chat, display_text, kb)
 
 
 async def _execute_ocr_job(
@@ -748,7 +776,15 @@ async def _execute_ocr_job(
 
     await asyncio.to_thread(edit, chat, status_id, _done_status_text(res, enhanced=enhance))
     stem = Path(filename).stem or "praach_ocr"
-    await _deliver_ocr_result(chat, doc_id, res, output_format, filename_stem=stem)
+    prefs = get_prefs(user_id)
+    await _deliver_ocr_result(
+        chat,
+        doc_id,
+        res,
+        output_format,
+        filename_stem=stem,
+        structure_view=(prefs.get("structure_view") == "on"),
+    )
     return res
 
 
@@ -885,7 +921,12 @@ async def handle_callback_async(cb: dict[str, Any]) -> None:
     if data.startswith("cfg:"):
         parts = data.split(":")
         if len(parts) == 3:
-            key_map = {"lang": "language_mode", "scan": "scan_mode", "fmt": "output_format"}
+            key_map = {
+                "lang": "language_mode",
+                "scan": "scan_mode",
+                "fmt": "output_format",
+                "struct": "structure_view",
+            }
             pref_key = key_map.get(parts[1])
             if pref_key:
                 try:
@@ -913,6 +954,25 @@ async def handle_callback_async(cb: dict[str, Any]) -> None:
 
         stored = json.loads(row["result"])
         stored_text = stored.get("extracted_text") or stored.get("text") or ""
+
+        if action == "str":
+            sections = stored.get("sections") or {"header": "", "body": stored_text, "footer": ""}
+            structured = ocr.format_structured_text(sections)
+            await asyncio.to_thread(answer_callback, cb_id, "Structure View ✓")
+            if not structured:
+                await asyncio.to_thread(send, chat, "No structured text available.")
+                return
+            if len(structured) > LONG_OUTPUT_THRESHOLD:
+                tmp_path = None
+                try:
+                    tmp_path = await asyncio.to_thread(_write_export_temp_file, structured, "txt", stored)
+                    await asyncio.to_thread(send_document, chat, tmp_path, "praach_structured.txt", "📑 Structure View")
+                finally:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
+            else:
+                await asyncio.to_thread(send, chat, structured)
+            return
 
         if action == "cln":
             await asyncio.to_thread(answer_callback, cb_id, "Cleaned ✓")

@@ -154,3 +154,56 @@ def test_multi_image_and_pdf_with_page_limit():
     assert any("MAX_PDF_PAGES=2" in w for w in limited.warnings)
     assert "ព្រះរាជាណាចក្រកម្ពុជា" in limited.text
     assert "Invoice number 2045" in limited.text
+
+
+def test_zone_segmentation_and_two_column_row_pairing():
+    page_w, page_h = 1000, 2000
+    items = [
+        # Header (cy_norm < 0.22)
+        {"box": (300, 100, 700, 160), "text": "ក្រសួងអប់រំ យុវជន និងកីឡា"},
+        {"box": (280, 190, 720, 230), "text": "Tel: +855 23-888-999"},
+        # Body: 2-column label/value row with vertical height offset
+        # (taller Khmer label + slightly shorter/lower English value -> MUST stay on same line!)
+        {"box": (80, 600, 320, 654), "text": "ឈ្មោះផលិតផល :"},
+        {"box": (350, 611, 560, 645), "text": "Product A"},
+        {"box": (600, 602, 740, 652), "text": "តម្លៃ :"},
+        {"box": (760, 610, 880, 644), "text": "$25.00"},
+        # Second body row (out-of-order input list to verify sorting!)
+        {"box": (360, 712, 520, 746), "text": "12/03/2026"},
+        {"box": (80, 700, 330, 754), "text": "កាលបរិច្ឆេទ :"},
+        # Footer (cy_norm > 0.80)
+        {"box": (100, 1740, 500, 1770), "text": "Verified Copy"},
+        {"box": (720, 1738, 900, 1772), "text": "Page 1 of 1"},
+    ]
+
+    sections = ocr.group_and_sort_regions(items, page_w, page_h)
+    assert "ក្រសួងអប់រំ យុវជន និងកីឡា" in sections["header"]
+    assert "Tel: +855 23-888-999" in sections["header"]
+
+    body_lines = sections["body"].splitlines()
+    assert len(body_lines) == 2
+    assert body_lines[0] == "ឈ្មោះផលិតផល : Product A តម្លៃ : $25.00"
+    assert body_lines[1] == "កាលបរិច្ឆេទ : 12/03/2026"
+
+    assert sections["footer"] == "Verified Copy Page 1 of 1"
+
+    formatted = ocr.format_structured_text(sections)
+    assert "📌 Header" in formatted and "📄 Body" in formatted and "📎 Footer" in formatted
+
+    # OCRResult and legacy dict both expose sections
+    res = ocr.extract_result(Image.open(IMG_DIR / "kh.png"))
+    assert set(res.sections.keys()) == {"header", "body", "footer"}
+    assert "ព្រះរាជាណាចក្រកម្ពុជា" in (res.sections["header"] + res.sections["body"])
+    legacy = ocr.extract(Image.open(IMG_DIR / "kh.png"))
+    assert set(legacy["sections"].keys()) == {"header", "body", "footer"}
+
+
+def test_small_crop_resolution_guard():
+    small_crop = Image.new("RGB", (120, 16), (255, 255, 255))
+    upscaled = ocr.upscale_small_crop(small_crop, min_height=24)
+    assert upscaled.height >= 32
+    assert upscaled.width > small_crop.width
+
+    normal_crop = Image.new("RGB", (120, 36), (255, 255, 255))
+    unchanged = ocr.upscale_small_crop(normal_crop, min_height=24)
+    assert unchanged.size == normal_crop.size

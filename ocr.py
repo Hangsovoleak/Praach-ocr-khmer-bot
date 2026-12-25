@@ -87,6 +87,11 @@ MIN_DET_CONF_ENHANCED: float = 0.35
 LOW_DET_MIN_TEXT_CONF: float = 0.85
 CROP_PADDING: int = 2
 MIN_CROP_SIZE: int = 2
+MIN_LINE_CROP_HEIGHT: int = 24
+SMALL_CROP_TARGET_HEIGHT: int = 36
+HEADER_MAX_Y_RATIO: float = 0.22
+FOOTER_MIN_Y_RATIO: float = 0.80
+ROW_CENTER_TOLERANCE_RATIO: float = 0.55
 EN_MIN_CONF: float = 0.70
 KH_SURE_CONF: float = 0.98
 EN_OVERRIDE_CONF: float = 0.85
@@ -118,6 +123,7 @@ class OCRResult:
     processing_ms: int
     warnings: list[str] = field(default_factory=list)
     detected_languages: list[str] = field(default_factory=list)
+    sections: dict[str, str] = field(default_factory=lambda: {"header": "", "body": "", "footer": ""})
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to JSON-compatible dict preserving legacy main.py/bot.py keys."""
@@ -133,7 +139,27 @@ class OCRResult:
             "page_count": self.page_count,
             "processing_ms": self.processing_ms,
             "warnings": list(self.warnings),
+            "sections": {
+                "header": self.sections.get("header", ""),
+                "body": self.sections.get("body", ""),
+                "footer": self.sections.get("footer", ""),
+            },
         }
+
+
+def format_structured_text(sections: dict[str, str]) -> str:
+    """Format header/body/footer sections cleanly for display or chat output."""
+    labels = (
+        ("header", "📌 Header"),
+        ("body", "📄 Body"),
+        ("footer", "📎 Footer"),
+    )
+    blocks: list[str] = []
+    for key, title in labels:
+        content = (sections.get(key) or "").strip()
+        if content:
+            blocks.append(f"{title}\n{content}")
+    return "\n\n".join(blocks)
 
 
 # ---------------------------------------------------------------------------
@@ -680,13 +706,30 @@ def _safe_crop(image: Image.Image, box: Sequence[float], pad: int = CROP_PADDING
     return image.crop((x1, y1, x2, y2))
 
 
+def upscale_small_crop(
+    crop: Image.Image,
+    *,
+    min_height: int = MIN_LINE_CROP_HEIGHT,
+    target_height: int = SMALL_CROP_TARGET_HEIGHT,
+) -> Image.Image:
+    """Cleanly upscale small text crops (< min_height) via bicubic resampling.
+
+    Avoids sharpening artifacts that can distort or break thin Khmer subscripts
+    (ជើងអក្សរ) on footer notes and Telegram-compressed photos.
+    """
+    if crop.height <= 0 or crop.height >= min_height:
+        return crop
+    scale = min(3.0, max(2.0, target_height / float(crop.height)))
+    new_w = max(1, int(round(crop.width * scale)))
+    new_h = max(1, int(round(crop.height * scale)))
+    return crop.resize((new_w, new_h), Image.Resampling.BICUBIC)
+
+
 def english(crop: Image.Image) -> tuple[str, float]:
     """Run Tesseract OCR on a single cropped text box for English/numeric text."""
     gray = crop.convert("L")
-    # Gently upscale tiny text boxes so Tesseract retains thin ASCII strokes.
-    if gray.height < 30 and gray.height > 0:
-        scale = 2
-        gray = gray.resize((gray.width * scale, gray.height * scale), Image.Resampling.BICUBIC)
+    # Gently upscale small ASCII crops so Tesseract retains thin strokes.
+    gray = upscale_small_crop(gray, min_height=30, target_height=48)
     padded = ImageOps.expand(gray, 12, fill=255)
     data = pytesseract.image_to_data(
         padded, lang="eng", config="--psm 7", output_type=pytesseract.Output.DICT
@@ -701,6 +744,133 @@ def english(crop: Image.Image) -> tuple[str, float]:
     text = " ".join(w for w, _ in words)
     confidence = sum(c for _, c in words) / len(words) / 100.0
     return text, confidence
+
+
+def classify_zone(
+    box: Sequence[float],
+    page_height: int,
+    *,
+    header_max_ratio: float = HEADER_MAX_Y_RATIO,
+    footer_min_ratio: float = FOOTER_MIN_Y_RATIO,
+) -> str:
+    """Classify a detected bounding box into header, body, or footer."""
+    if page_height <= 0:
+        return "body"
+    cy_norm = ((float(box[1]) + float(box[3])) / 2.0) / float(page_height)
+    if cy_norm < header_max_ratio:
+        return "header"
+    if cy_norm > footer_min_ratio:
+        return "footer"
+    return "body"
+
+
+def _group_items_into_rows(
+    items: Sequence[dict[str, Any]],
+    *,
+    tolerance_ratio: float = ROW_CENTER_TOLERANCE_RATIO,
+) -> list[list[dict[str, Any]]]:
+    """Group boxes into visual rows by vertical center so 2-column label/value pairs stay together.
+
+    Uses ``cy`` (vertical center) instead of top edge ``y1`` so slightly shorter
+    English/numeric values stay paired on the same row as taller Khmer labels
+    (e.g. ``ឈ្មោះផលិតផល :`` + ``Product A``).
+    """
+    if not items:
+        return []
+    ordered = sorted(items, key=lambda it: (it["cy"], it["x1"]))
+    rows: list[list[dict[str, Any]]] = [[ordered[0]]]
+    for item in ordered[1:]:
+        row = rows[-1]
+        row_cy = sum(x["cy"] for x in row) / len(row)
+        row_h = sum(x["h"] for x in row) / len(row)
+        ref_h = max(1.0, min(row_h, item["h"]))
+        if abs(item["cy"] - row_cy) <= ref_h * tolerance_ratio:
+            row.append(item)
+        else:
+            rows.append([item])
+    for row in rows:
+        row.sort(key=lambda it: it["x1"])
+    return rows
+
+
+def _assemble_rows_text(rows: Sequence[Sequence[dict[str, Any]]]) -> str:
+    """Join rows into text, preserving clear paragraph gaps on multi-line regions."""
+    if not rows:
+        return ""
+    lines = [" ".join(it["text"] for it in row if it.get("text")) for row in rows]
+    non_empty_indices = [i for i, line in enumerate(lines) if line]
+    if not non_empty_indices:
+        return ""
+    kept_lines = [lines[i] for i in non_empty_indices]
+    kept_rows = [rows[i] for i in non_empty_indices]
+    if len(kept_lines) < 3:
+        return postprocess_text("\n".join(kept_lines))
+
+    metrics = [
+        (
+            min(it["y1"] for it in row),
+            max(it["y2"] for it in row),
+            max(1.0, max(it["y2"] for it in row) - min(it["y1"] for it in row)),
+        )
+        for row in kept_rows
+    ]
+    heights = sorted(m[2] for m in metrics)
+    median_h = heights[len(heights) // 2]
+    gaps = [
+        metrics[i][0] - metrics[i - 1][1]
+        for i in range(1, len(metrics))
+        if metrics[i][0] > metrics[i - 1][1]
+    ]
+    baseline_gap = float(np.median(gaps)) if gaps else median_h * 0.5
+    para_threshold = max(median_h * PARAGRAPH_GAP_RATIO, baseline_gap * 2.2)
+
+    assembled = [kept_lines[0]]
+    for i in range(1, len(kept_lines)):
+        gap = metrics[i][0] - metrics[i - 1][1]
+        if gap > para_threshold:
+            assembled.append("")
+        assembled.append(kept_lines[i])
+    return postprocess_text("\n".join(assembled))
+
+
+def group_and_sort_regions(
+    items: Sequence[dict[str, Any]],
+    page_width: int,
+    page_height: int,
+) -> dict[str, str]:
+    """Group recognized box items into header, body, and footer with row-aware pairing.
+
+    Groups boxes into visual rows FIRST (by vertical center) so a single line can
+    never be split across zone boundaries due to 1-2px vertical jitter, then assigns
+    each complete row to ``header``, ``body``, or ``footer``.
+    Each item must contain ``box`` (x1, y1, x2, y2) and ``text``.
+    """
+    enriched: list[dict[str, Any]] = []
+    for raw in items:
+        text = (raw.get("text") or "").strip()
+        if not text:
+            continue
+        x1, y1, x2, y2 = (float(v) for v in raw["box"][:4])
+        h = max(1.0, y2 - y1)
+        cy = (y1 + y2) / 2.0
+        enriched.append({
+            "x1": x1,
+            "y1": y1,
+            "x2": x2,
+            "y2": y2,
+            "h": h,
+            "cy": cy,
+            "text": text,
+        })
+
+    zone_rows: dict[str, list[list[dict[str, Any]]]] = {"header": [], "body": [], "footer": []}
+    for row in _group_items_into_rows(enriched):
+        row_y1 = min(it["y1"] for it in row)
+        row_y2 = max(it["y2"] for it in row)
+        zone = classify_zone((0.0, row_y1, float(page_width), row_y2), page_height)
+        zone_rows[zone].append(row)
+
+    return {zone: _assemble_rows_text(zone_rows[zone]) for zone in ("header", "body", "footer")}
 
 
 def _resolve_language_mode(langs: set[str]) -> str:
@@ -745,12 +915,11 @@ class OCRService:
         enhance: bool,
         language_mode: LanguageMode,
         warnings: list[str],
-    ) -> tuple[str, list[float], set[str]]:
+    ) -> tuple[str, dict[str, str], list[float], set[str]]:
         prepared = preprocess_image(image, enhance=enhance, warnings=warnings)
         khmerocr = _models.get()
 
-        lines_out: list[str] = []
-        line_metrics: list[tuple[float, float, float]] = []
+        recognized_items: list[dict[str, Any]] = []
         scores: list[float] = []
         langs: set[str] = set()
 
@@ -759,10 +928,6 @@ class OCRService:
         with lock:
             detected_lines = khmerocr.detect(prepared)
             for line in detected_lines:
-                bounds = _compute_line_bounds(line, min_det_conf=det_floor)
-                if bounds is None:
-                    continue
-                parts: list[str] = []
                 for box in line:
                     det_conf = float(box[5])
                     if int(box[4]) != 1 or det_conf < det_floor:
@@ -771,15 +936,19 @@ class OCRService:
                     if crop is None:
                         continue
 
+                    # Resolution guard for small footer/Telegram-compressed lines (< 24px):
+                    # cleanly upscale without sharpening to protect thin Khmer subscripts (ជើងអក្សរ).
+                    kh_crop = upscale_small_crop(crop, min_height=MIN_LINE_CROP_HEIGHT)
+
                     if language_mode == "khmer":
-                        kh_res = khmerocr.recognize(crop)
+                        kh_res = khmerocr.recognize(kh_crop)
                         text, conf, lang = kh_res["text"], float(kh_res["text_confidence"]), "khmer"
                     elif language_mode == "english":
                         text, conf = english(crop)
                         lang = "english"
                     else:
                         en_text, en_conf = english(crop)
-                        kh_res = khmerocr.recognize(crop)
+                        kh_res = khmerocr.recognize(kh_crop)
                         kh_text = kh_res["text"]
                         kh_conf = float(kh_res["text_confidence"])
                         sure_khmer = kh_conf >= KH_SURE_CONF and en_conf < EN_OVERRIDE_CONF
@@ -797,40 +966,24 @@ class OCRService:
                         continue
 
                     if text and text.strip():
-                        parts.append(text.strip())
+                        recognized_items.append({
+                            "box": tuple(float(v) for v in box[:4]),
+                            "text": text.strip(),
+                            "conf": conf,
+                            "lang": lang,
+                        })
                         scores.append(conf)
                         langs.add(lang)
 
-                if parts:
-                    lines_out.append(" ".join(parts))
-                    line_metrics.append(bounds)
+        empty_sections = {"header": "", "body": "", "footer": ""}
+        if not recognized_items:
+            return "", empty_sections, scores, langs
 
-        if not lines_out:
-            return "", scores, langs
-
-        # Preserve genuine paragraph breaks on multi-line documents (>= 3 lines)
-        # without splitting tightly spaced headers/2-line cards.
-        if len(lines_out) >= 3:
-            heights = sorted(m[2] for m in line_metrics)
-            median_h = heights[len(heights) // 2]
-            gaps = [
-                line_metrics[idx][0] - line_metrics[idx - 1][1]
-                for idx in range(1, len(line_metrics))
-                if line_metrics[idx][0] > line_metrics[idx - 1][1]
-            ]
-            baseline_gap = float(np.median(gaps)) if gaps else median_h * 0.5
-            para_threshold = max(median_h * PARAGRAPH_GAP_RATIO, baseline_gap * 2.2)
-            assembled = [lines_out[0]]
-            for idx in range(1, len(lines_out)):
-                gap = line_metrics[idx][0] - line_metrics[idx - 1][1]
-                if gap > para_threshold:
-                    assembled.append("")
-                assembled.append(lines_out[idx])
-            raw_text = "\n".join(assembled)
-        else:
-            raw_text = "\n".join(lines_out)
-
-        return postprocess_text(raw_text), scores, langs
+        sections = group_and_sort_regions(recognized_items, prepared.width, prepared.height)
+        combined = postprocess_text(
+            "\n".join(sections[z] for z in ("header", "body", "footer") if sections[z])
+        )
+        return combined, sections, scores, langs
 
     def extract(
         self,
@@ -852,13 +1005,14 @@ class OCRService:
 
         warnings: list[str] = []
         page_texts: list[str] = []
+        section_lists: dict[str, list[str]] = {"header": [], "body": [], "footer": []}
         all_scores: list[float] = []
         all_langs: set[str] = set()
         page_count = 0
 
         for page_img in _iter_source_pages(source, max_pages=limit, dpi=dpi, warnings=warnings):
             page_count += 1
-            page_text, page_scores, page_langs = self._extract_single_page(
+            page_text, page_sections, page_scores, page_langs = self._extract_single_page(
                 page_img,
                 enhance=use_enhance,
                 language_mode=language_mode,
@@ -866,11 +1020,18 @@ class OCRService:
             )
             if page_text:
                 page_texts.append(page_text)
+                for zone in ("header", "body", "footer"):
+                    if page_sections.get(zone):
+                        section_lists[zone].append(page_sections[zone])
             else:
                 warnings.append(f"No text detected on page {page_count}.")
             all_scores.extend(page_scores)
             all_langs.update(page_langs)
 
+        merged_sections = {
+            zone: postprocess_text("\n\n".join(section_lists[zone])) if section_lists[zone] else ""
+            for zone in ("header", "body", "footer")
+        }
         combined_text = postprocess_text("\n\n".join(page_texts)) if page_texts else ""
         confidence = round(sum(all_scores) / len(all_scores), 3) if all_scores else None
         resolved_mode = _resolve_language_mode(all_langs)
@@ -884,6 +1045,7 @@ class OCRService:
             processing_ms=processing_ms,
             warnings=warnings,
             detected_languages=sorted(all_langs),
+            sections=merged_sections,
         )
 
     def extract_pdf(
