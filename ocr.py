@@ -564,10 +564,13 @@ def render_pdf_pages(
     target_dpi = PDF_DPI if dpi is None else max(72, min(300, int(dpi)))
 
     if pymupdf is not None:
-        if isinstance(source, (bytes, bytearray)):
-            doc = pymupdf.open(stream=bytes(source), filetype="pdf")
-        else:
-            doc = pymupdf.open(str(source))
+        try:
+            if isinstance(source, (bytes, bytearray)):
+                doc = pymupdf.open(stream=bytes(source), filetype="pdf")
+            else:
+                doc = pymupdf.open(str(source))
+        except Exception as exc:
+            raise ValueError("Invalid or corrupted PDF file.") from exc
         try:
             if getattr(doc, "needs_pass", False):
                 raise ValueError("PDF is password-protected.")

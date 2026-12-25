@@ -318,3 +318,57 @@ def test_ocr_queue_semaphore_and_queue_position():
     results = asyncio.run(run_both())
     assert results == [2, 4]
     assert queued_positions == [1]
+
+
+def test_kh_en_mix_accuracy_and_corrupt_files(monkeypatch):
+    from jiwer import cer
+
+    st = _install_mock_tg(monkeypatch)
+    bot.update_pref("1", "language_mode", "auto")
+    bot.update_pref("1", "scan_mode", "fast")
+    bot.update_pref("1", "output_format", "text")
+
+    truth = {
+        "kh": "ព្រះរាជាណាចក្រកម្ពុជា\nជាតិ សាសនា ព្រះមហាក្សត្រ",
+        "en": "Invoice number 2045\nTotal due: $125.50 on 12/03/2026",
+        "mix": "ព្រះរាជាណាចក្រកម្ពុជា\nKingdom of Cambodia 2026",
+    }
+    for name, expected in truth.items():
+        raw = (HERE / "img" / f"{name}.png").read_bytes()
+        monkeypatch.setattr(bot, "download", lambda fid, data=raw: data)
+        st["sent"].clear()
+        bot.process(_msg(photo=[{"file_id": f"img_{name}"}]))
+        extracted = st["sent"][-1]["text"]
+        assert cer(expected, extracted) < 0.15, f"{name} CER too high: {extracted!r}"
+
+    # Corrupt image & corrupt PDF handled gracefully without crashing
+    monkeypatch.setattr(bot, "download", lambda fid: b"\x89PNG\r\n\x1a\ncorrupt")
+    st["edited"].clear()
+    bot.process(_msg(photo=[{"file_id": "bad_img"}]))
+    assert any("Invalid image" in e["text"] for e in st["edited"])
+
+    monkeypatch.setattr(bot, "download", lambda fid: b"%PDF-1.4\ncorrupt")
+    st["edited"].clear()
+    bot.process(_msg(document={"file_id": "bad_pdf", "mime_type": "application/pdf", "file_name": "bad.pdf"}))
+    assert any("Could not read file" in e["text"] or "Invalid PDF" in e["text"] for e in st["edited"])
+
+    # Over-4096-character message chunking stays under Telegram's hard limit
+    long_text = "\n".join(f"Line {i:03d}: ព្រះរាជាណាចក្រកម្ពុជា Kingdom of Cambodia" for i in range(120))
+    assert len(long_text) > 4096
+    chunks = bot.split_message(long_text, limit=bot.SAFE_CHUNK_LIMIT)
+    assert len(chunks) >= 2
+    assert all(len(ch) <= bot.TELEGRAM_CHAR_LIMIT for ch in chunks)
+    assert "\n".join(chunks) == long_text
+
+
+def test_send_chunks_over_4096_chars(monkeypatch):
+    captured = []
+    monkeypatch.setattr(bot, "api", lambda method, **kw: captured.append(kw["text"]) or {"message_id": len(captured)})
+    long_text = "\n".join(f"Line {i:03d}: ព្រះរាជាណាចក្រកម្ពុជា Kingdom of Cambodia" for i in range(120))
+    assert len(long_text) > 4096
+    last_id = bot.send(1, long_text)
+    assert last_id == len(captured)
+    assert len(captured) >= 2
+    assert all(len(chunk) <= bot.TELEGRAM_CHAR_LIMIT for chunk in captured)
+    assert "\n".join(captured) == long_text
+
