@@ -84,7 +84,8 @@ SAFE_CHUNK_LIMIT: int = 3800
 MAX_FILE_SIZE_MB: int = _env_int("MAX_FILE_SIZE_MB", default=10, minimum=1, maximum=50)
 MAX_FILE_SIZE: int = MAX_FILE_SIZE_MB * 1024 * 1024
 MAX_PDF_PAGES: int = _env_int("MAX_PDF_PAGES", default=ocr.MAX_PDF_PAGES, minimum=1, maximum=200)
-MAX_CONCURRENT_OCR: int = _env_int("MAX_CONCURRENT_OCR", default=2, minimum=1, maximum=8)
+_DEFAULT_CONCURRENT_OCR: int = 1 if os.getenv("RENDER") else 2
+MAX_CONCURRENT_OCR: int = _env_int("MAX_CONCURRENT_OCR", default=_DEFAULT_CONCURRENT_OCR, minimum=1, maximum=8)
 LONG_OUTPUT_THRESHOLD: int = _env_int("LONG_OUTPUT_THRESHOLD", default=3500, minimum=500, maximum=4000)
 
 SUPPORTED_IMAGE_EXTS: set[str] = {".png", ".jpg", ".jpeg", ".webp"}

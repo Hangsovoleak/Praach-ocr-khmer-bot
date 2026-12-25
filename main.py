@@ -1,13 +1,17 @@
+import asyncio
+import hmac
 import io
 import json
 import os
 import sqlite3
 import time
 import uuid
-from typing import Optional
+from contextlib import asynccontextmanager
+from typing import Any, Optional
+from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
@@ -21,11 +25,84 @@ MAX = max(1, int(os.getenv("MAX_FILE_SIZE_MB", "10"))) * 1024 * 1024
 VALID_LANG_MODES = ("auto", "khmer", "english", "mixed")
 Image.MAX_IMAGE_PIXELS = 20_000_000
 
-app = FastAPI(title="Praach-OCR Khmer Chatbot")
-app.add_middleware(
-    TrustedHostMiddleware,
-    allowed_hosts=os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1,testserver").split(","),
-)
+_webhook_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _on_webhook_task_done(task: asyncio.Task[Any]) -> None:
+    _webhook_tasks.discard(task)
+    try:
+        exc = task.exception()
+    except asyncio.CancelledError:
+        return
+    if exc is not None:
+        # Log exception type only: message text can contain the bot token.
+        print("webhook task error:", type(exc).__name__)
+
+
+def _get_bot_module() -> Any:
+    """Lazy import avoids circular import when bot.py imports main."""
+    import bot  # noqa: PLC0415
+
+    return bot
+
+
+def _webhook_base_url() -> str:
+    return (os.getenv("RENDER_EXTERNAL_URL") or os.getenv("WEBHOOK_BASE_URL") or "").strip().rstrip("/")
+
+
+async def register_telegram_webhook(
+    base_url: str,
+    token: str,
+    secret_token: Optional[str] = None,
+) -> bool:
+    """Register Telegram webhook pointing to {base_url}/telegram/webhook."""
+    webhook_url = f"{base_url.rstrip('/')}/telegram/webhook"
+    payload: dict[str, Any] = {
+        "url": webhook_url,
+        "drop_pending_updates": False,
+        "allowed_updates": ["message", "callback_query"],
+    }
+    if secret_token:
+        payload["secret_token"] = secret_token
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.post(
+                f"https://api.telegram.org/bot{token}/setWebhook",
+                json=payload,
+            )
+            data = resp.json()
+        if not data.get("ok"):
+            print("setWebhook failed:", data.get("description", "unknown error"))
+            return False
+        print("Telegram webhook registered:", webhook_url)
+        return True
+    except Exception as exc:
+        print("setWebhook error:", type(exc).__name__)
+        return False
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    base_url = _webhook_base_url()
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    secret = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip() or None
+    if base_url and token:
+        await register_telegram_webhook(base_url, token, secret_token=secret)
+    yield
+
+
+def _allowed_hosts() -> list[str]:
+    hosts = [h.strip() for h in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1,testserver").split(",") if h.strip()]
+    base_url = _webhook_base_url()
+    if base_url:
+        host = urlparse(base_url).hostname
+        if host and host not in hosts and "*" not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+app = FastAPI(title="Praach-OCR Khmer Chatbot", lifespan=lifespan)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=_allowed_hosts())
 
 
 def q(sql, *a):
@@ -133,6 +210,35 @@ def health_root():
 @app.get("/api/health")
 def health():
     return _health_payload()
+
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: Optional[str] = Header(default=None),
+):
+    expected_secret = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+    if expected_secret:
+        if not x_telegram_bot_api_secret_token or not hmac.compare_digest(
+            x_telegram_bot_api_secret_token, expected_secret
+        ):
+            raise HTTPException(403, "Invalid webhook secret token")
+
+    try:
+        update = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON payload")
+
+    if not isinstance(update, dict):
+        raise HTTPException(400, "Update payload must be a JSON object")
+
+    if "message" in update or "callback_query" in update:
+        bot_mod = _get_bot_module()
+        task = asyncio.create_task(bot_mod.process_async(update))
+        _webhook_tasks.add(task)
+        task.add_done_callback(_on_webhook_task_done)
+
+    return {"ok": True}
 
 
 @app.post("/api/conversations")

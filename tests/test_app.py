@@ -184,3 +184,91 @@ def test_long_text_api_response_integrity(monkeypatch):
     assert body["extracted_text"] == long_text
     assert body["page_count"] == 3
     assert body["processing_ms"] == 420
+
+
+def test_telegram_webhook_security_and_dispatch(monkeypatch):
+    import asyncio
+    import types
+
+    dispatched = []
+
+    async def fake_process_async(update):
+        dispatched.append(update)
+
+    fake_bot = types.SimpleNamespace(process_async=fake_process_async)
+    monkeypatch.setattr(main, "_get_bot_module", lambda: fake_bot)
+
+    # /health stays 200 OK without triggering model loads
+    assert c.get("/health").status_code == 200
+
+    # With secret configured: missing or wrong token -> 403
+    monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", "s3cr3t-token")
+    update = {"update_id": 1, "message": {"chat": {"id": 1, "type": "private"}, "from": {"id": 1}, "text": "/start"}}
+
+    r_missing = c.post("/telegram/webhook", json=update)
+    assert r_missing.status_code == 403
+    assert dispatched == []
+
+    r_wrong = c.post(
+        "/telegram/webhook",
+        json=update,
+        headers={"X-Telegram-Bot-Api-Secret-Token": "wrong"},
+    )
+    assert r_wrong.status_code == 403
+    assert dispatched == []
+
+    # Valid secret -> 200 OK {"ok": true} and update dispatched
+    r_ok = c.post(
+        "/telegram/webhook",
+        json=update,
+        headers={"X-Telegram-Bot-Api-Secret-Token": "s3cr3t-token"},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json() == {"ok": True}
+    assert dispatched == [update]
+
+    # Callback query without secret env var set -> accepted
+    monkeypatch.delenv("TELEGRAM_WEBHOOK_SECRET", raising=False)
+    cb_update = {"update_id": 2, "callback_query": {"id": "cb1", "data": "cfg:open"}}
+    r_cb = c.post("/telegram/webhook", json=cb_update)
+    assert r_cb.status_code == 200
+    assert r_cb.json() == {"ok": True}
+    assert dispatched[-1] == cb_update
+
+    # register_telegram_webhook sends expected URL, secret_token, and drop_pending_updates=False
+    sent_requests = []
+
+    class FakeResp:
+        def json(self):
+            return {"ok": True}
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None):
+            sent_requests.append((url, json))
+            return FakeResp()
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeClient)
+    ok = asyncio.run(
+        main.register_telegram_webhook("https://example.onrender.com/", "dummy-tok", secret_token="sec")
+    )
+    assert ok is True
+    assert sent_requests == [
+        (
+            "https://api.telegram.org/botdummy-tok/setWebhook",
+            {
+                "url": "https://example.onrender.com/telegram/webhook",
+                "drop_pending_updates": False,
+                "allowed_updates": ["message", "callback_query"],
+                "secret_token": "sec",
+            },
+        )
+    ]

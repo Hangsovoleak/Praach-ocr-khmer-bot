@@ -1,5 +1,5 @@
-fastapi
-uvicorn
+fastapi==0.162.5
+uvicorn==0.54.0
 python-multipart
 httpx
 pillow
@@ -7,6 +7,5 @@ pytesseract
 opencv-python
 khmernormalizer
 pymupdf
+python-docx
 khmer-ocr @ git+https://github.com/seanghay/KhmerOCR@68c2c72
-pytest
-jiwer
